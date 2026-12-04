@@ -75,6 +75,9 @@ on:
       EXEMPTIONS_APP_PRIVATE_KEY:
         description: Exemptions secret applied by the Core Cloud team when exceptions are approved and required.
         required: false
+      read_repo_access_keys:
+        description: "Read-only deploy keys for private repositories that Terragrunt clones, such as modules in terraform.source. Pass the caller's READ_REPO_ACCESS_KEYS secret, which core-cloud-hod-git-configuration writes from read-repo-access."
+        required: false
 
 permissions:
   contents: read
@@ -101,6 +104,106 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Load Read Repo Access Keys
+        shell: bash
+        env:
+          READ_REPO_ACCESS_KEYS: ${{ secrets.read_repo_access_keys }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "${READ_REPO_ACCESS_KEYS}" ]; then
+            echo "No read_repo_access_keys passed, skipping."
+            exit 0
+          fi
+
+          dir="${RUNNER_TEMP}/read-repo-access"
+          rm -rf "${dir}"
+          mkdir "${dir}"
+
+          curl -fsSL --retry 3 https://api.github.com/meta \
+            | jq -er '.ssh_keys[] | "github.com " + .' > "${dir}/known_hosts"
+
+          tr -d '\r' <<< "${READ_REPO_ACCESS_KEYS}" | awk -v dir="${dir}" '
+            /^-----BEGIN OPENSSH PRIVATE KEY-----$/ { n++; file = sprintf("%s/key_%d", dir, n) }
+            file != "" { print > file }
+            /^-----END OPENSSH PRIVATE KEY-----$/ { close(file); file = "" }
+          '
+
+          shopt -s nullglob
+          keys=("${dir}"/key_*)
+          if [ "${#keys[@]}" -eq 0 ]; then
+            echo "::error::read_repo_access_keys holds no OpenSSH private keys."
+            exit 1
+          fi
+
+          # Container actions (e.g. gruntwork-io/terragrunt-action) mount RUNNER_TEMP at
+          # /github/runner_temp, so no path written here is valid in both places.
+          # The wrapper finds the directory it's in at run time, writes this run's
+          # config from the template there, and runs ssh with it. The config is
+          # created by whoever runs ssh, so ssh's ownership check on it passes.
+          cat > "${dir}/ssh" <<'WRAPPER'
+          #!/bin/sh
+          dir=$(cd "$(dirname "$0")" && pwd) || exit 255
+          config=$(mktemp "${dir}/config.XXXXXX") || exit 255
+          sed "s#@DIR@#${dir}#g" "${dir}/ssh_config.in" > "${config}"
+          ssh -F "${config}" "$@"
+          status=$?
+          rm -f "${config}"
+          exit "${status}"
+          WRAPPER
+          chmod 700 "${dir}/ssh"
+
+          count="${GIT_CONFIG_COUNT:-0}"
+          n=0
+          for key in "${keys[@]}"; do
+            n=$((n + 1))
+            comment="$(ssh-keygen -lf "${key}" | awk '{ $1 = ""; $2 = ""; $NF = ""; gsub(/^ +| +$/, ""); print }')"
+            if [[ ! "${comment}" =~ ^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\.git$ ]]; then
+              echo "::error::Read repo access key ${n} has comment '${comment}', not git@github.com:<owner>/<repo>.git, so it can't be matched to a repository."
+              exit 1
+            fi
+            repo_path="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+            host="read-repo-access-${n}"
+            # The wrapper fills in @DIR@ with wherever this directory is mounted
+            # when ssh runs.
+            {
+              echo "Host ${host}"
+              echo "  HostName github.com"
+              echo "  User git"
+              echo "  IdentityFile \"@DIR@/$(basename "${key}")\""
+              echo "  IdentitiesOnly yes"
+              echo "  IdentityAgent none"
+              echo "  BatchMode yes"
+              echo "  HostKeyAlias github.com"
+              echo "  UserKnownHostsFile \"@DIR@/known_hosts\""
+              echo "  StrictHostKeyChecking yes"
+            } >> "${dir}/ssh_config.in"
+
+            for url in "https://github.com/${repo_path}.git" \
+                       "git@github.com:${repo_path}.git" \
+                       "ssh://git@github.com/${repo_path}.git"; do
+              {
+                echo "GIT_CONFIG_KEY_${count}=url.ssh://${host}/${repo_path}.git.insteadOf"
+                echo "GIT_CONFIG_VALUE_${count}=${url}"
+              } >> "${GITHUB_ENV}"
+              count=$((count + 1))
+            done
+
+            greeting="$("${dir}/ssh" -T "${host}" 2>&1 || true)"
+            if [[ "${greeting}" == *"successfully authenticated"* ]]; then
+              echo "Loaded read-only deploy key for ${repo_path}"
+            else
+              echo "::error::GitHub rejected the read repo access key for ${repo_path}. Check the deploy key still exists on that repository."
+              exit 1
+            fi
+          done
+
+          echo "GIT_CONFIG_COUNT=${count}" >> "${GITHUB_ENV}"
+          cat >> "${GITHUB_ENV}" <<'GIT_SSH'
+          GIT_SSH_COMMAND=d="${RUNNER_TEMP}/read-repo-access"; [ -x "$d/ssh" ] || d=/github/runner_temp/read-repo-access; "$d/ssh"
+          GIT_SSH
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
