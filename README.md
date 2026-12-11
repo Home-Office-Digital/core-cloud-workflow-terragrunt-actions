@@ -65,6 +65,25 @@ Note: `.deletions` only destroys whole resources. This is exactly what you want 
 ## Usage of composite actions
 Please refer to the [Terragrunt workflow file](https://github.com/Home-Office-Digital/core-cloud-workflow-terragrunt-actions/blob/main/.github/workflows/standard-pipeline.yml) for examples of using composite actions.
 
+## Accessing other private/internal repos
+A workflow's `GITHUB_TOKEN` can only read its own repository, so Terragrunt can't clone a private or internal module from another repository on its own. `standard-pipeline.yml` loads read-only deploy keys for those repositories when the caller passes `read_repo_access_keys`.
+
+The keys are created by the `read-repo-access` automation in `core-cloud-hod-git-configuration`.
+
+```yaml
+        secrets:
+          account_id: ${{ secrets.ACCOUNT_ID }}
+          read_repo_access_keys: ${{ secrets.READ_REPO_ACCESS_KEYS }}
+```
+
+Before `terragrunt run-all init`, the pipeline points that repository's `https://`, `git@` and `ssh://` URLs at the matching key over SSH, so `terraform.source` keeps its usual form:
+
+```hcl
+terraform {
+  source = "git::https://github.com/Home-Office-Digital/core-cloud-codeartifact-tf-module.git?ref=1.1.0"
+}
+```
+
 ## Additional configuration
 The 'terragrunt-parallelism' input can be used to restrict the number of concurrent operations that the runner will execute. Reduce if your pipeline becomes unstable due to resource exhaustion.
 
